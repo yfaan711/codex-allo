@@ -299,7 +299,7 @@ public class FileUtils {
                 "source activate " + condaEnv + "\n\n" +
                 "echo \"Running 模型评测...\"\n" +
                 "export CRYPTOGRAPHY_OPENSSL_NO_LEGACY=1\n" +
-                "python3 /app/systemData/evaluation_code/art/eva_start.py &\n" +
+                "python3 /app/systemData/evaluation_code/secai-common/eva_start.py &\n" +
                 "python_pid=$!  # 获取Python进程PID\n\n" +
                 "# 等待Python进程完成（精准等待，避免阻塞）\n" +
                 "wait $python_pid  # 仅等待Python进程\n" +
