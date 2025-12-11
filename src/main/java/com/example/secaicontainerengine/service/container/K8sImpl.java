@@ -10,11 +10,16 @@ import com.example.secaicontainerengine.mapper.EvaluationResultMapper;
 import com.example.secaicontainerengine.mapper.ModelEvaluationMapper;
 import com.example.secaicontainerengine.pojo.dto.model.EvaluationResultTimeUse;
 import com.example.secaicontainerengine.pojo.dto.model.ResourceConfig;
-import com.example.secaicontainerengine.pojo.entity.*;
+import com.example.secaicontainerengine.pojo.entity.Container;
+import com.example.secaicontainerengine.pojo.entity.EvaluationMethod;
+import com.example.secaicontainerengine.pojo.entity.EvaluationResult;
+import com.example.secaicontainerengine.pojo.entity.ModelEvaluation;
+import com.example.secaicontainerengine.pojo.entity.ModelMessage;
 import com.example.secaicontainerengine.service.modelEvaluation.EvaluationResultService;
 import com.example.secaicontainerengine.util.PodUtil;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.jcraft.jsch.*;
 import freemarker.template.TemplateException;
 import io.fabric8.kubernetes.api.model.ContainerStatus;
 import io.fabric8.kubernetes.api.model.HasMetadata;
@@ -29,13 +34,21 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
-import java.io.*;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.*;
-import java.util.concurrent.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 import static com.example.secaicontainerengine.util.YamlUtil.getName;
@@ -63,8 +76,20 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
     @Value("${nfs.rootPath}")
     private String rootPath;
 
+    /**
+     * NFS 服务器 IP，同时也是 SFTP host
+     */
     @Value("${sftp.host}")
     private String nfsIp;
+
+    @Value("${sftp.port}")
+    private int sftpPort;
+
+    @Value("${sftp.username}")
+    private String sftpUsername;
+
+    @Value("${sftp.password}")
+    private String sftpPassword;
 
     @Autowired
     private ContainerMapper containerMapper;
@@ -109,7 +134,8 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
     @Value("${localhost.resultUrl}")
     private String resultUrl;
 
-    // 初始化接口
+    // ===================== 初始化接口 =====================
+
     @Override
     public List<ByteArrayInputStream> initNew(ModelMessage modelMessage, List<String> evaluationTypes) throws IOException, TemplateException {
         List<ByteArrayInputStream> streams = new ArrayList<>();
@@ -148,13 +174,14 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
         return streams;
     }
 
-    // 启动接口
+    // ===================== 启动接口 =====================
+
     @Override
     public void start(Long userId, Long modelId, List<ByteArrayInputStream> streams) throws IOException {
 
         for (ByteArrayInputStream stream : streams) {
 
-            // 重要：getName 会读取 stream，所以要复制一份用于真正 create
+            // getName 会消费流，所以先读到 byte[]
             byte[] yamlBytes = stream.readAllBytes();
             ByteArrayInputStream streamForName = new ByteArrayInputStream(yamlBytes);
             ByteArrayInputStream streamForCreate = new ByteArrayInputStream(yamlBytes);
@@ -170,7 +197,7 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
             taskExecutor.execute(() -> {
                 long startTime = System.currentTimeMillis();
 
-                // === (1) Upsert evaluation_result，避免重复插入 ===
+                // 1. upsert evaluation_result
                 LambdaQueryWrapper<EvaluationResult> erQw = new LambdaQueryWrapper<>();
                 erQw.eq(EvaluationResult::getModelId, modelId)
                         .eq(EvaluationResult::getEvaluateMethodId, evaluationMethodId);
@@ -191,16 +218,15 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
                 }
 
                 try {
-                    // === (2) Pod 已存在就先删 ===
+                    // 2. 若 Pod 已存在先删除，避免 409
                     Pod oldPod = K8sClient.pods().inNamespace("default").withName(containerName).get();
                     if (oldPod != null) {
                         log.warn("Pod {} 已存在，先删除再重建", containerName);
                         K8sClient.pods().inNamespace("default").withName(containerName).delete();
-                        // 简单等一小会让 apiserver 清理（避免立刻 409）
                         Thread.sleep(1500);
                     }
 
-                    // === (3) 正式创建 Pod ===
+                    // 3. 创建 Pod
                     HasMetadata metadata = K8sClient.resource(streamForCreate).inNamespace("default").create();
                     log.info("Pod {} 创建成功: {}", containerName, metadata.getMetadata().getName());
 
@@ -220,6 +246,8 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
         }
     }
 
+    // ===================== 监听 Pod 状态 =====================
+
     @Override
     public void watchStatus(Long userId, Long modelId, String containerName) {
         final CountDownLatch closeLatch = new CountDownLatch(1);
@@ -233,36 +261,34 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
                     @Override
                     public void eventReceived(Action action, Pod pod) {
                         String phase = pod.getStatus().getPhase();
+                        String evaluateMethod = containerName.split("-")[2];
                         log.info("action: {} phase: {}", action, phase);
 
-                // 打印详细的 Pending 原因（用于调试）
-                if (phase.equals("Pending")) {
-                    // 打印 Pod Conditions（状态条件）
-                    if (pod.getStatus().getConditions() != null) {
-                        pod.getStatus().getConditions().forEach(condition -> {
-                            log.info("Pod Condition - Type: {}, Status: {}, Reason: {}, Message: {}",
-                                condition.getType(), condition.getStatus(),
-                                condition.getReason(), condition.getMessage());
-                        });
-                    }
-                    // 打印容器状态（等待原因）
-                    if (pod.getStatus().getContainerStatuses() != null) {
-                        pod.getStatus().getContainerStatuses().forEach(cs -> {
-                            if (cs.getState() != null && cs.getState().getWaiting() != null) {
-                                log.warn("容器 {} 等待中 - Reason: {}, Message: {}",
-                                    cs.getName(),
-                                    cs.getState().getWaiting().getReason(),
-                                    cs.getState().getWaiting().getMessage());
+                        // Pending 状态下打印详细原因
+                        if ("Pending".equals(phase)) {
+                            if (pod.getStatus().getConditions() != null) {
+                                pod.getStatus().getConditions().forEach(condition -> {
+                                    log.info("Pod Condition - Type: {}, Status: {}, Reason: {}, Message: {}",
+                                            condition.getType(), condition.getStatus(),
+                                            condition.getReason(), condition.getMessage());
+                                });
                             }
-                        });
-                    }
-                }
+                            if (pod.getStatus().getContainerStatuses() != null) {
+                                pod.getStatus().getContainerStatuses().forEach(cs -> {
+                                    if (cs.getState() != null && cs.getState().getWaiting() != null) {
+                                        log.warn("容器 {} 等待中 - Reason: {}, Message: {}",
+                                                cs.getName(),
+                                                cs.getState().getWaiting().getReason(),
+                                                cs.getState().getWaiting().getMessage());
+                                    }
+                                });
+                            }
+                        }
 
-                        // 记录 creationTime
+                        // 记录时间
                         statusTimestamps.putIfAbsent("creationTime",
                                 Instant.parse(pod.getMetadata().getCreationTimestamp()));
 
-                        // Pending -> ContainerCreating
                         if ("Pending".equals(phase)) {
                             List<ContainerStatus> css = pod.getStatus().getContainerStatuses();
                             if (css != null) {
@@ -277,18 +303,18 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
                             }
                         }
 
-                        // Running
                         if ("Running".equals(phase)) {
                             statusTimestamps.putIfAbsent("runningStart", Instant.now());
                         }
 
-                        // === 关键：Succeeded / Failed 都处理 ===
+                        // Succeeded / Failed 统一处理
                         if (("Succeeded".equals(phase) || "Failed".equals(phase))
                                 && !statusTimestamps.containsKey("finishStart")) {
 
                             statusTimestamps.put("finishStart", Instant.now());
                             log.info("Pod {} 结束，phase={}", containerName, phase);
 
+                            // 获取日志并保存（本地 + NFS）
                             try {
                                 String logs = K8sClient.pods()
                                         .inNamespace("default")
@@ -296,6 +322,7 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
                                         .inContainer(containerName)
                                         .getLog();
                                 if (logs != null && !logs.isEmpty()) {
+                                    savePodLogs(userId, modelId, evaluateMethod, phase, logs);
                                     parseMonitorResults(logs, containerName);
                                 }
                             } catch (Exception e) {
@@ -308,14 +335,14 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
                                 log.error("记录Pod时间失败", e);
                             }
 
-                            // === 更新 evaluation_result 最终状态 ===
+                            // 更新 evaluation_result 状态
                             updateEvaluationResultFinalStatus(containerName, phase);
 
-                            // === Pod 完成后删除，释放资源，同时触发 DELETED 让 watch 关闭 ===
+                            // 删除 Pod 触发 DELETED
                             deleteSingle(userId, containerName);
                         }
 
-                        // container 表更新（Running / Succeeded / Failed 都更新）
+                        // container 表状态同步
                         if (action == Action.ADDED || action == Action.MODIFIED) {
                             Container c = Container.builder()
                                     .containerName(containerName)
@@ -364,6 +391,8 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
         }
     }
 
+    // ===================== 评测结果状态收尾 =====================
+
     private void updateEvaluationResultFinalStatus(String podName, String phase) {
         Long modelId = Long.parseLong(podName.split("-")[1]);
         String evaluateMethod = podName.split("-")[2];
@@ -384,6 +413,8 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
         }
     }
 
+    // ===================== Pod 回收与查询 =====================
+
     @Override
     public void deleteSingle(Long userId, String containerName) {
         K8sClient.pods().inNamespace("default").withName(containerName).delete();
@@ -401,7 +432,7 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
         return containerMapper.getContainerNameByModelId(modelId);
     }
 
-    // ===== 原有 recordPodTime / parseMonitorResults / calculatePodResourceFromModel 不变 =====
+    // ===================== 时间统计 =====================
 
     public void recordPodTime(String containerName, Map<String, Instant> statusTimestamps) throws JsonProcessingException {
         Instant containerCreatingStart = statusTimestamps.get("containerCreatingStart");
@@ -456,6 +487,8 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
         }
     }
 
+    // ===================== 日志解析（显存/内存使用） =====================
+
     public void parseMonitorResults(String monitorLogs, String podName) {
         Long modelId = Long.parseLong(podName.split("-")[1]);
         String evaluateMethod = podName.split("-")[2];
@@ -482,6 +515,145 @@ public class K8sImpl extends ServiceImpl<ContainerMapper, Container> implements 
         }
         evaluationResultMapper.updateById(er);
     }
+
+    // ===================== 日志保存：本地 + NFS (SFTP) =====================
+
+    /**
+     * 统一入口：同时尝试保存到本地和 NFS。
+     * 无论 Pod 成功/失败，都会调用。
+     */
+    private void savePodLogs(Long userId, Long modelId, String evaluateMethod, String phase, String logs) {
+        // 1. 本地一份
+        try {
+            savePodLogsLocal(userId, modelId, evaluateMethod, phase, logs);
+        } catch (Exception e) {
+            log.warn("本地保存 Pod 日志失败，userId: {}, modelId: {}, evaluateMethod: {}",
+                    userId, modelId, evaluateMethod, e);
+        }
+
+        // 2. NFS SFTP 一份
+        try {
+            savePodLogsToNfs(userId, modelId, evaluateMethod, phase, logs);
+        } catch (Exception e) {
+            log.warn("通过 SFTP 保存 Pod 日志到 NFS 失败，userId: {}, modelId: {}, evaluateMethod: {}",
+                    userId, modelId, evaluateMethod, e);
+        }
+    }
+
+    /**
+     * 本地保存 Pod 日志
+     * 路径形如：{secAI-container-engine 进程启动目录}/logs/{userId}/{modelId}/{evaluateMethod}/xxx.log
+     */
+    private void savePodLogsLocal(Long userId, Long modelId, String evaluateMethod, String phase, String logs) throws IOException {
+        String appRoot = System.getProperty("user.dir");
+
+        Path logDir = Path.of(
+                appRoot,
+                "logs",
+                String.valueOf(userId),
+                String.valueOf(modelId),
+                evaluateMethod
+        );
+        Files.createDirectories(logDir);
+
+        String fileName = String.format(
+                "%s-%s-%d.log",
+                evaluateMethod,
+                phase,
+                System.currentTimeMillis()
+        );
+        Path logFile = logDir.resolve(fileName);
+
+        Files.writeString(
+                logFile,
+                logs,
+                StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING
+        );
+
+        log.info("本地 Pod 日志已保存: {}", logFile.toAbsolutePath());
+    }
+
+    /**
+     * 通过 SFTP 把 Pod 日志保存到 NFS
+     * 路径：rootPath/userData/{userId}/{modelId}/{evaluationData}/{evaluateMethod}/logs/xxx.log
+     */
+    private void savePodLogsToNfs(Long userId, Long modelId, String evaluateMethod, String phase, String logs) throws Exception {
+        String remoteDir = String.format(
+                "%s/%s/%d/%d/%s/%s/logs",
+                rootPath,
+                userData,
+                userId,
+                modelId,
+                evaluationData,
+                evaluateMethod
+        );
+
+        String fileName = String.format(
+                "%s-%s-%d.log",
+                evaluateMethod,
+                phase,
+                System.currentTimeMillis()
+        );
+
+        uploadTextBySftp(remoteDir, fileName, logs);
+    }
+
+    /**
+     * 通用 SFTP 文本上传工具
+     */
+    private void uploadTextBySftp(String remoteDir, String fileName, String content) throws JSchException, SftpException, IOException {
+        Session session = null;
+        Channel channel = null;
+        ChannelSftp sftp = null;
+        try {
+            JSch jsch = new JSch();
+            session = jsch.getSession(sftpUsername, nfsIp, sftpPort);
+            session.setPassword(sftpPassword);
+
+            Properties config = new Properties();
+            config.put("StrictHostKeyChecking", "no");
+            session.setConfig(config);
+            session.connect(10_000);
+
+            channel = session.openChannel("sftp");
+            channel.connect(10_000);
+            sftp = (ChannelSftp) channel;
+
+            // 逐级创建目录
+            String[] folders = remoteDir.split("/");
+            String pathSoFar = "";
+            for (String f : folders) {
+                if (f == null || f.isEmpty()) continue;
+                pathSoFar = pathSoFar + "/" + f;
+                try {
+                    sftp.cd(pathSoFar);
+                } catch (SftpException e) {
+                    sftp.mkdir(pathSoFar);
+                    sftp.cd(pathSoFar);
+                }
+            }
+
+            try (InputStream is = new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8))) {
+                sftp.put(is, fileName);
+            }
+
+            log.info("SFTP 日志上传成功: {}/{}", remoteDir, fileName);
+        } finally {
+            if (sftp != null) {
+                sftp.disconnect();
+            }
+            if (channel != null) {
+                channel.disconnect();
+            }
+            if (session != null) {
+                session.disconnect();
+            }
+        }
+    }
+
+    // ===================== 资源计算 =====================
 
     @Override
     public ResourceConfig calculatePodResourceFromModel(ModelMessage modelMessage) {
