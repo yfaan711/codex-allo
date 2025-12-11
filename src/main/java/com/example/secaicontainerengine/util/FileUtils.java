@@ -52,15 +52,19 @@ public class FileUtils {
                 }
 
                 if (zipEntry.isDirectory()) {
-                    // 创建目录
-                    if (!newFile.mkdirs()) {
-                        throw new BusinessException(ErrorCode.SYSTEM_ERROR, "无法创建目录: " + newFile.getPath());
+                    // 目录存在就不要再创建
+                    if (!newFile.exists()) {
+                        if (!newFile.mkdirs()) {
+                            throw new BusinessException(ErrorCode.SYSTEM_ERROR, "无法创建目录: " + newFile.getPath());
+                        }
                     }
                 } else {
-                    // 确保父目录存在
+                    // 文件情况：先确保父目录存在
                     File parentDir = newFile.getParentFile();
-                    if (!parentDir.exists() && !parentDir.mkdirs()) {
-                        throw new BusinessException(ErrorCode.SYSTEM_ERROR, "无法创建父目录: " + parentDir.getPath());
+                    if (!parentDir.exists()) {
+                        if (!parentDir.mkdirs()) {
+                            throw new BusinessException(ErrorCode.SYSTEM_ERROR, "无法创建父目录: " + parentDir.getPath());
+                        }
                     }
 
                     // 写入文件
@@ -470,10 +474,13 @@ public class FileUtils {
 //        }
 //    }
 
-    public static void generateEvaluationYamlConfigs(EvaluationConfig evaluationConfig, BusinessConfig businessConfig, String outputPath) throws IOException {
+    /**
+     * 为检测任务生成评估YAML配置
+     */
+    public static void generateDetectionEvaluationYaml(EvaluationConfig evaluationConfig, BusinessConfig businessConfig, String outputPath) throws IOException {
 
-        
-        log.info("使用通用模板生成配置文件");
+
+        log.info("使用检测任务模板生成配置文件");
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("model", buildModelSection(evaluationConfig));
         // 传递 task 类型给 buildEvaluationSection
@@ -543,6 +550,7 @@ public class FileUtils {
         estimatorParams.put("clip_values", Arrays.asList(0, 1));
         estimatorParams.put("device", "cuda");
         estimatorParams.put("device_type", "gpu");
+        estimatorParams.put("channels_first", true);
         modelEstimator.put("parameters", estimatorParams);
 
         Map<String, Object> modelConfig = new HashMap<>();
